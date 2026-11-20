@@ -45,13 +45,25 @@ def kibana(method, path, **kwargs):
                             headers=headers, timeout=kwargs.pop("timeout", 120), **kwargs)
 
 
+def http_status(error):
+    """The HTTP status in an elasticsearch or requests exception, if there is one."""
+    meta = getattr(error, "meta", None)
+    response = getattr(error, "response", None)
+    return getattr(meta, "status", None) or getattr(response, "status_code", None)
+
+
 def wait_for(name, check, timeout=900, interval=5):
+    """Retry check() until it returns true. A 401 or 403 stops at once: waiting will not fix a wrong password."""
     deadline = time.time() + timeout
+    last = "no answer yet"
     while time.time() < deadline:
         try:
             if check():
                 return
-        except Exception:  # not up yet
-            pass
+            last = "not ready yet"
+        except Exception as e:  # not up yet, unless the credentials are wrong
+            if http_status(e) in (401, 403):
+                sys.exit(f"{name} refused the credentials (HTTP {http_status(e)}). Check ELASTIC_PASSWORD in .env.")
+            last = f"{type(e).__name__}: {str(e)[:200]}"
         time.sleep(interval)
-    sys.exit(f"Timed out waiting for {name}")
+    sys.exit(f"Timed out waiting for {name} after {timeout} s. Last error: {last}")

@@ -1,0 +1,5 @@
+# Versions the chat page was tested with.
+fastapi==0.162.0
+uvicorn==0.54.0
+requests==2.34.2
+elasticsearch==9.5.1

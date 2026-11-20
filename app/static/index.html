@@ -209,7 +209,6 @@ function addBot(html) { const d = document.createElement("div"); d.className = "
 function botHtml(r) {
   if (r.status !== "completed") return `<div class="answer err">The workflow ${esc(r.status)}${r.error ? ": " + esc(r.error) : ""}.</div><div class="meta"><a href="${r.kibana_link}" target="_blank" rel="noopener">Open in Kibana</a></div>`;
   const byLaya = r.decided_by === "laya";
-  const lowest = Math.min(...["intent", "category", "period"].map(q => (r.laya[q] || {}).probability ?? 1));
   const badge = byLaya
     ? `<span class="badge"><span class="dot" style="background:var(--s3)"></span>Decided by Laya</span>`
     : `<span class="badge"><span class="dot" style="background:var(--s2)"></span>Laya unsure, LLM decided (${esc(CONFIG.fallback_model || "Haiku")})</span>`;

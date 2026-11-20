@@ -13,6 +13,7 @@ Creates everything the demo needs and is safe to run again:
 import json
 import random
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,19 +59,50 @@ def openrouter_headers():
     return {"Authorization": f"Bearer {env('OPENROUTER_API_KEY', required=True)}"}
 
 
+def preset_works(slug, model):
+    """True if the preset exists on this OpenRouter account and points at the expected model."""
+    resp = requests.post(OPENROUTER_CHAT, headers=openrouter_headers(), timeout=60,
+                         json={"model": f"@preset/{slug}", "messages": [{"role": "user", "content": "Reply with ok"}]})
+    return resp.ok and resp.json().get("model") == model
+
+
 def upsert_preset(slug, model, extra):
-    """An OpenRouter preset holds the settings Elasticsearch's OpenAI-compatible inference service cannot send."""
+    """An OpenRouter preset holds the settings Elasticsearch's OpenAI-compatible inference service cannot send.
+
+    OpenRouter only lets a management key create or change presets. With
+    OPENROUTER_MANAGEMENT_KEY set, setup creates them; without it, setup uses
+    presets that already exist on the account.
+    """
     config = {"model": model, "temperature": 0, "max_tokens": 256, **extra}
+    management_key = env("OPENROUTER_MANAGEMENT_KEY")
+    headers = {"Authorization": f"Bearer {management_key}"} if management_key else openrouter_headers()
     resp = requests.post(f"https://openrouter.ai/api/v1/presets/{slug}/chat/completions",
-                         headers=openrouter_headers(), json={**config, "messages": [{"role": "user", "content": "preset"}]},
+                         headers=headers, json={**config, "messages": [{"role": "user", "content": "preset"}]},
                          timeout=60)
+    if resp.ok:
+        return "created or updated"
+    if resp.status_code in (401, 403) and preset_works(slug, model):
+        return "exists (not updated: that needs OPENROUTER_MANAGEMENT_KEY)"
+    if resp.status_code in (401, 403):
+        sys.exit(f"OpenRouter would not create the preset @{slug} (HTTP {resp.status_code}: {resp.text[:200]}).\n"
+                 "Creating presets needs a management key. Either set OPENROUTER_MANAGEMENT_KEY in .env "
+                 "(https://openrouter.ai/settings/management-keys), or create the preset by hand at "
+                 f"https://openrouter.ai/settings/presets with the name {slug} and these settings: {json.dumps(config)}. "
+                 "Then run: docker compose up setup")
     resp.raise_for_status()
 
 
 def ensure_endpoint(client, inference_id, slug):
-    """Create the chat_completion endpoint if missing. Never delete a working one first."""
+    """Create the chat_completion endpoint if missing. Never delete a working one first.
+
+    An existing endpoint gets the current API key and rate limit through the
+    update API, so a rotated OPENROUTER_API_KEY takes effect when setup runs again.
+    """
+    rate_limit = {"requests_per_minute": int(env("OPENROUTER_RPM", "120"))}
     if client.options(ignore_status=[404]).inference.get(inference_id=inference_id).meta.status == 200:
-        return "exists"
+        client.inference.update(inference_id=inference_id, task_type="chat_completion", inference_config={
+            "service_settings": {"api_key": env("OPENROUTER_API_KEY", required=True), "rate_limit": rate_limit}})
+        return "exists, key and rate limit updated"
     for attempt in range(6):
         try:
             client.inference.put(
@@ -82,7 +114,7 @@ def ensure_endpoint(client, inference_id, slug):
                         "api_key": env("OPENROUTER_API_KEY", required=True),
                         "model_id": f"@preset/{slug}",
                         "url": OPENROUTER_CHAT,
-                        "rate_limit": {"requests_per_minute": int(env("OPENROUTER_RPM", "120"))},
+                        "rate_limit": rate_limit,
                     },
                 },
             )
@@ -105,19 +137,18 @@ MAPPINGS = {
         "id": {"type": "keyword"}, "text": {"type": "text"}, "intent": {"type": "keyword"},
         "category": {"type": "keyword"}, "period": {"type": "keyword"}, "amount": {"type": "double"},
         "merchant": {"type": "keyword"}, "twin_of": {"type": "keyword"}}},
-    INDEX_RESULTS: {"dynamic_templates": [
-        {"probabilities": {"path_match": "probabilities.*", "mapping": {"type": "object", "enabled": False}}}],
-        "properties": {
+    INDEX_RESULTS: {"properties": {
             "run_id": {"type": "keyword"}, "message_id": {"type": "keyword"}, "classifier": {"type": "keyword"},
             "intent": {"type": "keyword"}, "category": {"type": "keyword"}, "period": {"type": "keyword"},
             "intent_ok": {"type": "boolean"}, "category_ok": {"type": "boolean"}, "period_ok": {"type": "boolean"},
             "all_ok": {"type": "boolean"}, "min_probability": {"type": "float"}, "latency_ms": {"type": "float"},
-            "input_tokens": {"type": "long"}, "output_tokens": {"type": "long"}, "error": {"type": "text"},
+            "laya_latency_ms": {"type": "float"}, "input_tokens": {"type": "long"},
+            "output_tokens": {"type": "long"}, "decided_by": {"type": "keyword"}, "error": {"type": "text"},
             "@timestamp": {"type": "date"}}},
     INDEX_ROUTER_LOG: {"properties": {
         "@timestamp": {"type": "date"}, "text": {"type": "text"}, "intent": {"type": "keyword"},
         "category": {"type": "keyword"}, "period": {"type": "keyword"}, "decided_by": {"type": "keyword"},
-        "laya_min_probability": {"type": "float"}, "answer": {"type": "text"},
+        "laya_min_probability": {"type": "float"}, "labels_ok": {"type": "keyword"}, "answer": {"type": "text"},
         "workflow_execution_id": {"type": "keyword"}}},
 }
 
@@ -146,11 +177,13 @@ def seed_expenses(client):
         for category, (merchants, low, high, per_month) in MERCHANTS.items():
             if rng.random() < per_month / 30:
                 amount = round(rng.uniform(low, high) if category != "housing" else rng.choice([2100, 96.4, 69.99, 41.15]), 2)
-                when = date.replace(hour=rng.randint(7, 22), minute=rng.randint(0, 59))
+                # Never in the future: today's expenses fall between 07:00 and now.
+                when = min(date.replace(hour=rng.randint(7, 22), minute=rng.randint(0, 59)), now)
+                merchant = rng.choice(merchants)
                 docs.append({"_index": INDEX_EXPENSES, "_source": {
                     "@timestamp": when.isoformat(), "amount": amount, "currency": "USD",
-                    "merchant": rng.choice(merchants), "category": category,
-                    "description": f"{category} at {rng.choice(merchants)}", "source": "seed"}})
+                    "merchant": merchant, "category": category,
+                    "description": f"{category} at {merchant}", "source": "seed"}})
     helpers.bulk(client, docs, refresh="wait_for")
     return f"{len(docs)} seeded"
 
@@ -176,6 +209,10 @@ def render_workflow():
         "__FALLBACK_ENDPOINT__": LLMS[FALLBACK_LLM][0],
         "__EXTRACT_ENDPOINT__": LLMS[FALLBACK_LLM][0],
         "__MIN_PROBABILITY__": env("ROUTER_MIN_PROBABILITY", "0.7"),
+        # "|index|search|other|": check_labels looks for "|<label>|" in these.
+        "__INTENT_OPTIONS__": "|" + "|".join(labels.INTENTS) + "|",
+        "__CATEGORY_OPTIONS__": "|" + "|".join(labels.CATEGORIES) + "|",
+        "__PERIOD_OPTIONS__": "|" + "|".join(labels.PERIODS) + "|",
     }
     for token, value in replacements.items():
         template = template.replace(token, value)
@@ -209,7 +246,8 @@ def run_workflow(text, timeout=180):
     execution_id = resp.json()["workflowExecutionId"]
     deadline = time.time() + timeout
     while time.time() < deadline:
-        execution = kibana("GET", f"/api/workflows/executions/{execution_id}").json()
+        resp = kibana("GET", f"/api/workflows/executions/{execution_id}")
+        execution = resp.json() if resp.ok else {}
         if execution.get("status") in ("completed", "failed", "cancelled", "timed_out"):
             return execution_id, execution
         time.sleep(2)
@@ -222,7 +260,11 @@ def main():
     client = es()
     step("Waiting for Elasticsearch, Kibana and Laya")
     wait_for("Elasticsearch", lambda: client.info())
-    wait_for("Kibana", lambda: kibana("GET", "/api/status").json()["status"]["overall"]["level"] == "available")
+    def kibana_available():
+        resp = kibana("GET", "/api/status")
+        resp.raise_for_status()  # 503 while starting; 401 means a wrong password
+        return resp.json()["status"]["overall"]["level"] == "available"
+    wait_for("Kibana", kibana_available)
     wait_for("Laya", lambda: requests.get(env("LAYA_URL", "http://laya:8000") + "/health", timeout=5).ok)
     license_info = client.license.get()["license"]
     print(f"Elasticsearch {client.info()['version']['number']}, license {license_info['type']} ({license_info['status']})")
@@ -234,8 +276,8 @@ def main():
     key_ok, key_status = openrouter_key_ok()
     if key_ok:
         for role, (inference_id, slug, model, extra) in LLMS.items():
-            upsert_preset(slug, model, extra)
-            print(f"{role:7} preset @{slug} -> {model}; endpoint {inference_id}: {ensure_endpoint(client, inference_id, slug)}")
+            preset = upsert_preset(slug, model, extra)
+            print(f"{role:7} preset @{slug} -> {model}: {preset}; endpoint {inference_id}: {ensure_endpoint(client, inference_id, slug)}")
     else:
         print(f"WARNING: skipped ({key_status}). Laya still works; the LLM fallback, the merchant")
         print("extraction and the LLM baselines need a valid key. Fix .env, then: docker compose up setup")
@@ -260,13 +302,24 @@ def main():
     if not key_ok:
         print("Skipped: the workflow's LLM steps need a valid OpenRouter key.")
         return
-    for text in ("I paid $4.50 for a flat white at Blue Bottle", "how much did I spend on coffee last month?"):
+    failed = []
+    for text, intent in (("I paid $4.50 for a flat white at Blue Bottle", "index"),
+                         ("how much did I spend on coffee last month?", "search")):
         execution_id, execution = run_workflow(text)
-        log = client.search(index=INDEX_ROUTER_LOG, size=1, query={"term": {"workflow_execution_id": execution_id}})
-        hits = log["hits"]["hits"]
-        summary = hits[0]["_source"] if hits else {}
+        summary = {}
+        for _ in range(10):  # the log step waits for a refresh; this covers the rare slow one
+            hits = client.search(index=INDEX_ROUTER_LOG, size=1,
+                                 query={"term": {"workflow_execution_id": execution_id}})["hits"]["hits"]
+            if hits:
+                summary = hits[0]["_source"]
+                break
+            time.sleep(1)
         print(f"[{execution.get('status')}] {text!r} -> intent={summary.get('intent')} category={summary.get('category')} "
               f"period={summary.get('period')} decided_by={summary.get('decided_by')} | {summary.get('answer')}")
+        if execution.get("status") != "completed" or summary.get("intent") != intent:
+            failed.append(text)
+    if failed:
+        sys.exit(f"Smoke test failed for {failed}. Open the workflow's executions in Kibana to see which step failed.")
 
     public = env("KIBANA_PUBLIC_URL", "http://localhost:5601")
     print(f"""

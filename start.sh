@@ -21,10 +21,16 @@ if [ ! -f .env ]; then
   if [ -z "$key" ]; then
     read -r -s -p "OpenRouter API key (https://openrouter.ai/settings/keys), or Enter to skip: " key; echo
   fi
+  mkey="${OPENROUTER_MANAGEMENT_KEY:-}"
+  if [ -n "$key" ] && [ -z "$mkey" ]; then
+    echo "Setup creates three OpenRouter presets once, and OpenRouter only allows that with a management key."
+    read -r -s -p "OpenRouter management key (https://openrouter.ai/settings/management-keys), or Enter if the presets exist: " mkey; echo
+  fi
   sed -e "s|<choose-a-password>|$(random 20)|" \
       -e "s|<choose-another-password>|$(random 20)|" \
       -e "s|<32+-random-characters>|$(random 48)|" \
       -e "s|<openrouter-api-key>|${key}|" \
+      -e "s|^OPENROUTER_MANAGEMENT_KEY=.*|OPENROUTER_MANAGEMENT_KEY=${mkey}|" \
       -e "s|^ES_PORT=.*|ES_PORT=$(free_port 9200)|" \
       -e "s|^KIBANA_PORT=.*|KIBANA_PORT=$(free_port 5601)|" \
       -e "s|^APP_PORT=.*|APP_PORT=$(free_port 8080)|" \
@@ -40,12 +46,20 @@ echo "Starting the stack. The first start downloads images and Laya's model (abo
 docker compose up -d --build
 
 echo "Waiting for setup to finish..."
+# The first start pulls images and Laya's model, so allow 30 minutes.
+deadline=$(( $(date +%s) + ${SETUP_TIMEOUT_SECONDS:-1800} ))
 while true; do
   status=$(docker compose ps -a setup --format '{{.State}} {{.ExitCode}}' 2>/dev/null || true)
   case "$status" in
     "exited 0") break ;;
     exited*) echo "Setup failed. Details: docker compose logs setup"; exit 1 ;;
   esac
+  if [ "$(date +%s)" -gt "$deadline" ]; then
+    echo "Setup did not finish in time. Setup only starts once Kibana and Laya are healthy:"
+    docker compose ps -a
+    echo "Look at the service that is not healthy with: docker compose logs <service>"
+    exit 1
+  fi
   sleep 5
 done
 docker compose logs setup --no-log-prefix | sed -n '/== Smoke test/,$p'

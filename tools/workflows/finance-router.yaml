@@ -6,8 +6,10 @@
 #   probabilities. If every needed answer is at least min_probability likely,
 #   its labels are used and no LLM is called to classify.
 # Tier 2, fallback: a small LLM classifies only the messages Laya is unsure of.
-# Then the message is either saved as an expense (index), answered with a
-# templated ES|QL query (search), or politely refused (other).
+# Every label, from either tier, is checked against the allowed options
+# before it is used, so only known values reach the expenses index or the
+# ES|QL template. Then the message is either saved as an expense (index),
+# answered with a templated ES|QL query (search), or politely refused (other).
 name: Finance router (Laya first, LLM fallback)
 description: >
   Routes a finance message: records an expense or answers a spending question.
@@ -65,10 +67,14 @@ steps:
         {%- if a.intent.choice != "other" and p_category < inputs.min_probability -%}{%- assign ok = false -%}{%- endif -%}
         {%- if a.intent.choice == "search" and p_period < inputs.min_probability -%}{%- assign ok = false -%}{%- endif -%}
         {%- if ok -%}laya{%- else -%}llm{%- endif -%}
+      # The lowest probability among the answers the gate checked, for the log.
       laya_min_probability: |-
         {%- assign a = steps.laya.output.data.answers -%}
         {%- assign m = a.intent.probabilities[a.intent.choice] -%}
-        {%- if a.category.probabilities[a.category.choice] < m -%}{%- assign m = a.category.probabilities[a.category.choice] -%}{%- endif -%}
+        {%- assign p_category = a.category.probabilities[a.category.choice] -%}
+        {%- assign p_period = a.period.probabilities[a.period.choice] -%}
+        {%- if a.intent.choice != "other" and p_category < m -%}{%- assign m = p_category -%}{%- endif -%}
+        {%- if a.intent.choice == "search" and p_period < m -%}{%- assign m = p_period -%}{%- endif -%}
         {{ m }}
 
   - name: decide
@@ -113,14 +119,60 @@ steps:
           period: "{{ steps.llm_labels.output.period }}"
           decided_by: llm
 
+  # Only known labels go further. An LLM can answer with anything, for
+  # example a category with quotes in it, and the category ends up inside the
+  # ES|QL query and the expenses index. Anything outside the option lists is
+  # treated as "other".
+  - name: check_labels
+    type: data.set
+    with:
+      labels_ok: |-
+        {%- assign ok = true -%}
+        {%- assign probe = "|" | append: variables.intent | append: "|" -%}
+        {%- unless "__INTENT_OPTIONS__" contains probe -%}{%- assign ok = false -%}{%- endunless -%}
+        {%- assign probe = "|" | append: variables.category | append: "|" -%}
+        {%- unless "__CATEGORY_OPTIONS__" contains probe -%}{%- assign ok = false -%}{%- endunless -%}
+        {%- assign probe = "|" | append: variables.period | append: "|" -%}
+        {%- unless "__PERIOD_OPTIONS__" contains probe -%}{%- assign ok = false -%}{%- endunless -%}
+        {%- if ok -%}yes{%- else -%}no{%- endif -%}
+
   # ---------------------------------------------------------------- act
   - name: act
     type: switch
-    expression: "{{ variables.intent }}"
+    expression: "{%- if variables.labels_ok == 'yes' -%}{{ variables.intent }}{%- else -%}invalid{%- endif -%}"
     cases:
       - match: index
         steps:
-          - name: amount
+          # The amount, most specific match first: a number after a currency
+          # sign, then a number with cents, then a number after words like
+          # "for", "paid" or "spent", then any number. "bought 2 lattes for
+          # 9.40" saves 9.40, not 2.
+          - name: amount_currency
+            type: data.regexExtract
+            source: "{{ inputs.text }}"
+            errorIfNoMatch: false
+            with:
+              pattern: "[$€£₹]\\s?([0-9][0-9,]*(?:\\.[0-9]{1,2})?)"
+              fields:
+                value: "$1"
+          - name: amount_decimal
+            type: data.regexExtract
+            source: "{{ inputs.text }}"
+            errorIfNoMatch: false
+            with:
+              pattern: "(?<![0-9.,])([0-9][0-9,]*\\.[0-9]{1,2})(?![0-9])"
+              fields:
+                value: "$1"
+          - name: amount_keyword
+            type: data.regexExtract
+            source: "{{ inputs.text }}"
+            errorIfNoMatch: false
+            with:
+              pattern: "\\b(?:for|paid|pay|spent|spend|cost|costs|was|total)\\s+([0-9][0-9,]*(?:\\.[0-9]{1,2})?)"
+              flags: "i"
+              fields:
+                value: "$1"
+          - name: amount_any
             type: data.regexExtract
             source: "{{ inputs.text }}"
             errorIfNoMatch: false
@@ -128,6 +180,11 @@ steps:
               pattern: "([0-9][0-9,]*(?:\\.[0-9]{1,2})?)"
               fields:
                 value: "$1"
+          - name: amount
+            type: data.set
+            if: "steps.amount_any.output.value : *"
+            with:
+              amount: "{{ steps.amount_currency.output.value | default: steps.amount_decimal.output.value | default: steps.amount_keyword.output.value | default: steps.amount_any.output.value }}"
           # Laya picks labels but cannot copy free text, so the merchant name
           # comes from a short LLM call.
           - name: merchant
@@ -141,34 +198,43 @@ steps:
                 Return only the merchant or payee name in this message, or the word none.
                 Message: {{ inputs.text }}
               temperature: 0
+          # "none", an empty reply or a failed call all become "unknown".
+          - name: merchant_name
+            type: data.set
+            with:
+              merchant_name: |-
+                {%- assign m = steps.merchant.output.content | default: "" | strip | remove: '"' -%}
+                {%- assign check = m | downcase | remove: "." -%}
+                {%- if check == "" or check == "none" or check == "unknown" or check == "n/a" -%}unknown{%- else -%}{{ m }}{%- endif -%}
           # No amount in the message: ask for it instead of saving a zero.
           - name: no_amount_answer
             type: data.set
-            if: "not steps.amount.output.value : *"
+            if: "not steps.amount_any.output.value : *"
             with:
               answer: "I could not find an amount in that message. Try something like: paid 12.50 for lunch at Chipotle."
           - name: save_expense
             type: elasticsearch.index
-            if: "steps.amount.output.value : *"
+            if: "steps.amount_any.output.value : *"
             with:
               index: "{{ consts.expensesIndex }}"
               refresh: "wait_for"
               document:
                 "@timestamp": "{{ now | date: '%s%L' }}"
-                amount: "${{ steps.amount.output.value | remove: ',' | plus: 0 }}"
+                amount: "${{ variables.amount | remove: ',' | plus: 0 }}"
                 currency: USD
-                merchant: "{{ steps.merchant.output.content | default: 'unknown' | strip }}"
+                merchant: "{{ variables.merchant_name }}"
                 category: "{{ variables.category }}"
                 description: "{{ inputs.text }}"
                 source: router
           - name: index_answer
             type: data.set
-            if: "steps.amount.output.value : *"
+            if: "steps.amount_any.output.value : *"
             with:
-              answer: "Saved {{ steps.amount.output.value }} USD at {{ steps.merchant.output.content | default: 'unknown' | strip }} under {{ variables.category }}."
+              answer: "Saved {{ variables.amount }} USD at {{ variables.merchant_name }} under {{ variables.category }}."
       - match: search
         steps:
-          # Templated ES|QL: no model writes the query.
+          # Templated ES|QL: no model writes the query, and check_labels has
+          # already made sure the category and period are known options.
           - name: build_query
             type: data.set
             with:
@@ -193,6 +259,7 @@ steps:
             with:
               answer: "You spent {{ steps.run_query.output.values[0][0] | default: 0 }} USD on {{ variables.category | replace: 'all', 'everything' }} ({{ variables.period | replace: '_', ' ' }}), {{ steps.run_query.output.values[0][1] | default: 0 }} payments."
     default:
+      # "other", or labels that failed check_labels.
       - name: other_answer
         type: data.set
         with:
@@ -203,6 +270,9 @@ steps:
     type: elasticsearch.index
     with:
       index: "{{ consts.logIndex }}"
+      # Searchable as soon as the workflow finishes, so the app and the setup
+      # smoke test can read it straight away.
+      refresh: "wait_for"
       document:
         "@timestamp": "{{ now | date: '%s%L' }}"
         text: "{{ inputs.text }}"
@@ -210,6 +280,7 @@ steps:
         category: "{{ variables.category }}"
         period: "{{ variables.period }}"
         decided_by: "{{ variables.decided_by }}"
+        labels_ok: "{{ variables.labels_ok }}"
         laya_min_probability: "${{ variables.laya_min_probability | plus: 0 }}"
         answer: "{{ variables.answer }}"
         workflow_execution_id: "{{ execution.id }}"

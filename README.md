@@ -43,6 +43,11 @@ Follow the numbers to trace one message from start to finish.
 - An [OpenRouter API key](https://openrouter.ai/settings/keys). A few dollars
   of credit is plenty: running the full test costs well under $1. Without a key,
   Laya still routes, but the LLM steps are skipped.
+- For the first setup only, an [OpenRouter management key](https://openrouter.ai/settings/management-keys)
+  in `OPENROUTER_MANAGEMENT_KEY` in `.env`. Setup uses it to create three
+  presets (`router-sonnet`, `router-haiku`, `router-llama`) that hold settings
+  the inference endpoints cannot send, such as temperature 0. OpenRouter only
+  lets a management key create presets. Once they exist, you can remove it.
 - About 5 GB of free disk for images and Laya's model.
 - `bash` for `start.sh` (built in on macOS and Linux; use WSL or Git Bash on Windows).
 
@@ -171,34 +176,41 @@ Treat these numbers as a rough check, not a benchmark. It is one run of 200
 messages that I generated myself, on one laptop. It checks only the three
 labels, not saving or querying. The router rows are not a separate run: for
 each threshold, the script takes Laya's answer where it was sure enough and
-Haiku's answer where it was not. Test with your own messages before you trust
-any of it.
+Haiku's answer where it was not, and a message passed on to Haiku counts
+Laya's time plus Haiku's. Test with your own messages before you trust any of
+it.
 
 ![Benchmark results](docs/images/benchmark.png)
 
-Results on the 200 labeled messages in `data/messages.jsonl` (2026-11-06):
+Results on the 200 labeled messages in `data/messages.jsonl` (2026-11-20):
 
 | Classifier | All three labels correct | Different answer when reworded | Typical latency | Cost per 1M decisions |
 |---|---|---|---|---|
 | Claude Sonnet 4.6 | 99.0% | 0% | 2.0 s | $1,401 |
 | Claude Haiku 5.5 | 98.0% | 0% | 2.0 s | $60 |
-| Llama 3.1 8B | 37.0% | 23% | 2.0 s | $19 |
-| Laya (CPU, Docker) | 55.0% | 37% | 1.3 s | $36, if the machine is busy all month |
-| Router, threshold 0.6 | 96.5% | 7% | 2.0 s | $87 |
-| Router, threshold 0.7 | 97.5% | 3% | 2.0 s | $92 |
+| Llama 3.1 8B | 37.0% | 23% | 2.0 s | $8 |
+| Laya (CPU, Docker) | 55.0% | 37% | 0.8 s | $22, if the machine is busy all month |
+| Router, threshold 0.6 | 96.5% | 7% | 2.8 s | $74 |
+| Router, threshold 0.7 | 97.5% | 3% | 2.8 s | $78 |
+
+Laya's speed varies from run to run. An earlier run on the same laptop, on
+2026-11-06, gave the same answers but took 1.3 s per decision, which puts
+Laya at $39 and the router at 0.7 at $96 per 1M decisions.
 
 What the numbers suggest:
 
 - **Moving off a large model is the biggest saving.** Haiku is within one point
   of Sonnet for this task at 1/23 of the cost, and the router at 0.7 is about
-  15 times cheaper than Sonnet. One Laya machine costs about $73 a month
+  18 times cheaper than Sonnet. One Laya machine costs about $73 a month
   ($0.10 x 730 hours), the price of about 52,000 Sonnet decisions, so below
   that volume it cannot pay for itself even if it answered every message alone.
 - **Against a cheap small LLM, Laya on CPU does not pay here.** Laya is rarely
   confident (only 6% of messages reach 0.7 on every answer), so the router
-  still asks the LLM for 86 to 94% of messages and pays for both.
+  still asks the LLM for 86 to 94% of messages and pays for both. It is also
+  slower: a message passed on to Haiku waits for Laya first, about 2.8 s
+  against 2.0 s for Haiku alone.
 - **The numbers are a worst case for Laya.** It ran on CPU inside a shared
-  Docker VM at about 2,800 decisions per hour. On a GPU it is reported to be
+  Docker VM at about 4,500 decisions per hour (2,500 on the earlier run). On a GPU it is reported to be
   much faster, which would cut its cost per decision sharply.
 - **Llama 3.1 8B** often answered with an option's description instead of its
   name ("save this purchase to my expenses" instead of `index`), which counts
@@ -223,9 +235,9 @@ How the test works:
 |---|---|
 | Accuracy | Intent on every message, category on index and search messages, period on search messages, and "all three correct" |
 | Flip rate | 30 messages have a reworded twin with the same labels; the share answered differently |
-| Latency | p50 and p95 per message, as seen by the caller |
+| Latency | p50 and p95 per message, as seen by the caller. For the router, a passed-on message counts Laya's time plus the LLM's |
 | LLM cost | Average tokens per message (real counts from the Elasticsearch inference stream) times the OpenRouter list price, read when the test runs |
-| Laya cost | `LAYA_HOURLY_USD` divided by the measured throughput, which assumes the machine is busy all month. Separately, the monthly cost of keeping one machine up (`LAYA_HOURLY_USD` x 730 hours) divided by each LLM's cost per decision gives the break-even volume per month. These are two views of the same machine, not costs to add together |
+| Laya cost | `LAYA_HOURLY_USD` divided by the throughput, which assumes the machine is busy all month. `laya-serve` answers one request at a time, so throughput is one divided by the mean latency. Separately, the monthly cost of keeping one machine up (`LAYA_HOURLY_USD` x 730 hours) divided by each LLM's cost per decision gives the break-even volume per month. These are two views of the same machine, not costs to add together |
 | Router | Laya's labels when its probability is at least the threshold, otherwise Haiku's, for thresholds from 0.5 to 0.95. Worked out from the Laya and Haiku runs, not run through the workflow. Its cost adds Haiku's cost for the passed-on messages to Laya's, so it also assumes the Laya machine is busy all month |
 
 The LLMs are called through the same Elasticsearch inference endpoints the
@@ -262,8 +274,10 @@ workflow uses. Per-message results are in `results/per_message.csv` and the
 flowchart TD
     U["Message"] --> L["laya: http step<br/>three choice questions"]
     L --> G{"laya_gate: is every needed answer<br/>at least min_probability likely?"}
-    G -- yes --> S{"act: switch on intent"}
-    G -- no --> F["llm_classify: ai.prompt<br/>Claude Haiku 5.5, plain JSON"] --> S
+    G -- yes --> C{"check_labels: is every label<br/>one of the known options?"}
+    G -- no --> F["llm_classify: ai.prompt<br/>Claude Haiku 5.5, plain JSON"] --> C
+    C -- yes --> S{"act: switch on intent"}
+    C -- no --> O
     S -- index --> X["amount: regex<br/>merchant: short LLM call"] --> IX["save_expense<br/>elasticsearch.index"]
     S -- search --> Q["build_query: ES|QL from a template<br/>category + period, no LLM"] --> EQ["run_query<br/>elasticsearch.esql.query"]
     S -- other --> O["polite reply"]
@@ -281,11 +295,19 @@ flowchart TD
 - **Laya's probability.** The gate uses Laya's probability for the option it
   chose. Laya also returns an entropy-based `confidence`, which is lower and
   harder to explain.
+- **Only known labels go further.** `check_labels` compares every label with
+  the option lists from `tools/labels.py`, whichever tier decided. An LLM can
+  answer with anything, and the category ends up inside the ES|QL query and
+  the expenses index, so a label outside the lists gets the "other" reply.
 - **Search needs no model.** Questions become ES|QL from a fixed template, so
   no model writes queries.
 - **Saving needs the LLM once.** Laya can pick labels but cannot copy text out
-  of a message, so the merchant name always comes from a short LLM call. A
-  message without an amount is not saved; the router asks for one instead.
+  of a message, so the merchant name always comes from a short LLM call ("none"
+  or a failed call is saved as "unknown"). The amount comes from regexes, most
+  specific first: a number after a currency sign, then a number with cents,
+  then a number after words like "for" or "paid", then any number, so "bought
+  2 lattes for 9.40" saves 9.40. A message without an amount is not saved; the
+  router asks for one instead.
 
 ## Lessons learned
 
@@ -310,11 +332,25 @@ flowchart TD
 |---|---|
 | A port is in use | `start.sh` picks free ports on the first run. Otherwise set `ES_PORT`, `KIBANA_PORT`, `APP_PORT`, `LAYA_PORT` in `.env`. |
 | Setup failed | `docker compose logs setup`. Fix the cause, then `docker compose up setup`. |
-| "OpenRouter answered HTTP 401" | The key in `.env` is wrong or revoked. Replace it, then `docker compose up setup`. |
+| "OpenRouter answered HTTP 401" | The key in `.env` is wrong or revoked. Replace it, then `docker compose up setup`, which also updates the key in the existing inference endpoints. |
+| "OpenRouter would not create the preset" | Creating presets needs a management key. Set `OPENROUTER_MANAGEMENT_KEY` in `.env`, or create the preset by hand at https://openrouter.ai/settings/presets with the name and settings the message shows, then `docker compose up setup`. |
+| Setup stops with "refused the credentials" | `ELASTIC_PASSWORD` in `.env` does not match the cluster. If you changed it after the first start, `docker compose down -v` and start again. |
+| `start.sh` says setup did not finish in time | Setup waits for Kibana and Laya to be healthy. `docker compose ps -a` shows which one is not; `docker compose logs <service>` says why. |
 | Slow first start | Laya downloads 1.7 GB once; `docker compose logs -f laya` shows progress. |
 | Containers restart or stop | Give Docker more memory (about 8 GB for this stack). |
 | Features stop working after 30 days | The trial license expired. `docker compose down -v`, then start again. |
 | You want Elastic 9.5.7 | Its Docker images were not published yet on 2026-11-06. Set `STACK_VERSION=9.5.7` in `.env` once they are. |
+
+## Run the unit tests
+
+The scoring, the router maths, the rendered workflow and the amount patterns
+have unit tests that need no running services:
+
+```bash
+docker compose run --rm --no-deps -v "$PWD/tools/tests:/app/tests" bench python -m unittest discover -s tests -t . -v
+```
+
+GitHub Actions runs the same tests on every push (`.github/workflows/tests.yml`).
 
 ## Stop and reset
 
@@ -335,6 +371,8 @@ docker compose down -v     # stop and delete everything, including the trial
 | `tools/setup.py` | One-shot setup |
 | `tools/workflows/finance-router.yaml` | The router workflow template |
 | `tools/bench.py` | The test script |
+| `tools/tests/` | Unit tests |
+| `app/requirements.txt`, `tools/requirements.txt` | Pinned Python dependencies |
 | `data/messages.jsonl` | 200 labeled messages (87 save, 82 search, 31 other, including 30 reworded twins) |
 | `data/benchmark-snapshot/` | The results shown in the Benchmark tab until you run your own |
 | `LICENSE` | Apache License 2.0 |

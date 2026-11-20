@@ -15,10 +15,11 @@ import time
 from pathlib import Path
 
 import requests
+from elasticsearch import ApiError, Elasticsearch
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 APP = Path(__file__).resolve().parent
 KIBANA = os.getenv("KIBANA_URL", "http://kibana:5601").rstrip("/")
@@ -27,24 +28,52 @@ PUBLIC_KIBANA = os.getenv("KIBANA_PUBLIC_URL", "http://localhost:5601").rstrip("
 AUTH = ("elastic", os.getenv("ELASTIC_PASSWORD", ""))
 WORKFLOW = "finance-router"
 DEFAULT_MIN_P = float(os.getenv("ROUTER_MIN_PROBABILITY", "0.7"))
-FALLBACK_MODEL = "anthropic/claude-haiku-5.5"
+# Must match the fallback model in tools/common.py (LLMS["haiku"]); docker-compose.yml passes the same value.
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "anthropic/claude-haiku-5.5")
 TERMINAL = {"completed", "failed", "cancelled", "timed_out"}
 
 app = FastAPI(title="Two-tier finance router")
 app.mount("/static", StaticFiles(directory=APP / "static"), name="static")
+es = Elasticsearch(ES, basic_auth=AUTH, request_timeout=30)
 
 
 def kibana(method, path, **kwargs):
     return requests.request(method, KIBANA + path, auth=AUTH, headers={"kbn-xsrf": "true"}, timeout=60, **kwargs)
 
 
+def kibana_json(method, path, **kwargs):
+    """A Kibana API call that must succeed: an error becomes a readable 502 instead of a JSON parse error."""
+    resp = kibana(method, path, **kwargs)
+    if not resp.ok:
+        raise HTTPException(502, f"Kibana answered HTTP {resp.status_code} for {path}: {resp.text[:200]}")
+    try:
+        return resp.json()
+    except ValueError:
+        raise HTTPException(502, f"Kibana sent something that is not JSON for {path}: {resp.text[:200]}")
+
+
+_benchmark_cache = {}
+
+
 def benchmark():
+    """Your latest test run if there is one, otherwise the snapshot. Read again only when the file changes."""
     for path, source in ((Path("/app/results/summary.json"), "your latest local benchmark run"),
                          (APP / "data" / "benchmark-snapshot" / "summary.json", "the benchmark snapshot shipped with the repo")):
-        if path.exists():
+        if not path.exists():
+            continue
+        mtime = path.stat().st_mtime
+        cached = _benchmark_cache.get(path)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
             data = json.loads(path.read_text())
-            data["source"] = source
-            return data
+        except ValueError:  # being written right now: keep what we had
+            if cached:
+                return cached[1]
+            continue
+        data["source"] = source
+        _benchmark_cache[path] = (mtime, data)
+        return data
     return None
 
 
@@ -65,8 +94,8 @@ def cost_per_decision(name):
 
 
 class Ask(BaseModel):
-    text: str
-    min_probability: float | None = None
+    text: str = Field(max_length=1000)
+    min_probability: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
 
 
 @app.get("/")
@@ -91,10 +120,11 @@ def get_benchmark():
 @app.get("/api/recent")
 def recent():
     def esql(query):
-        resp = requests.post(f"{ES}/_query", auth=AUTH, json={"query": query}, timeout=30)
-        if not resp.ok:
+        try:
+            body = es.esql.query(query=query, format="json")
+        except ApiError as e:
+            print(f"ES|QL query failed ({e.meta.status}): {query}: {str(e)[:300]}", flush=True)
             return []
-        body = resp.json()
         cols = [c["name"] for c in body["columns"]]
         return [dict(zip(cols, row)) for row in body["values"]]
     return {
@@ -111,16 +141,14 @@ def ask(body: Ask):
         raise HTTPException(400, "Type a message first.")
     min_p = body.min_probability if body.min_probability is not None else DEFAULT_MIN_P
     started = time.monotonic()
-    resp = kibana("POST", f"/api/workflows/workflow/{WORKFLOW}/run", json={"inputs": {"text": text, "min_probability": min_p}})
-    if not resp.ok:
-        raise HTTPException(502, f"Kibana did not start the workflow: HTTP {resp.status_code} {resp.text[:200]}")
-    execution_id = resp.json()["workflowExecutionId"]
+    execution_id = kibana_json("POST", f"/api/workflows/workflow/{WORKFLOW}/run",
+                               json={"inputs": {"text": text, "min_probability": min_p}})["workflowExecutionId"]
 
     # The step list catches up a moment after the status turns terminal, so a
     # completed run is read only once its last step (log) is listed.
     execution = {}
     while time.monotonic() - started < 180:
-        execution = kibana("GET", f"/api/workflows/executions/{execution_id}").json()
+        execution = kibana_json("GET", f"/api/workflows/executions/{execution_id}")
         status = execution.get("status")
         logged = any(s["stepId"] == "log" and s.get("status") in TERMINAL for s in execution.get("stepExecutions", []))
         if status in TERMINAL and (status != "completed" or logged):
@@ -128,15 +156,14 @@ def ask(body: Ask):
         time.sleep(0.4)
     elapsed_ms = (time.monotonic() - started) * 1000
 
-    # Executions are stored in Elasticsearch and become searchable about a
-    # second after they are written, so read with short retries: the final
-    # labels and answer from the router-log document the workflow writes, and
-    # Laya's probabilities and token counts from the step details.
+    # The final labels and answer come from the router-log document the
+    # workflow writes (its log step waits for a refresh), and Laya's
+    # probabilities and token counts from the step details, which can lag a
+    # moment behind, so both are read with short retries.
     log_doc = {}
-    for _ in range(20):
-        hit = requests.post(f"{ES}/router-log/_search", auth=AUTH, timeout=30,
-                            json={"size": 1, "query": {"term": {"workflow_execution_id": execution_id}}}).json()
-        hits = (hit.get("hits") or {}).get("hits") or []
+    for _ in range(10):
+        hits = es.search(index="router-log", size=1,
+                         query={"term": {"workflow_execution_id": execution_id}})["hits"]["hits"]
         if hits or execution.get("status") != "completed":
             log_doc = hits[0]["_source"] if hits else {}
             break
@@ -145,10 +172,10 @@ def ask(body: Ask):
     wanted = {"laya", "llm_classify", "merchant"}
     steps = {}
     for _ in range(10):
-        execution = kibana("GET", f"/api/workflows/executions/{execution_id}").json()
+        execution = kibana_json("GET", f"/api/workflows/executions/{execution_id}")
         for s in execution.get("stepExecutions", []):
             if s["stepId"] in wanted and s["stepId"] not in steps and s.get("status") == "completed":
-                output = kibana("GET", f"/api/workflows/executions/{execution_id}/step/{s['id']}").json().get("output")
+                output = kibana_json("GET", f"/api/workflows/executions/{execution_id}/step/{s['id']}").get("output")
                 if output:
                     steps[s["stepId"]] = {"ms": s.get("executionTimeMs"), "output": output}
         ran = {s["stepId"] for s in execution.get("stepExecutions", [])} & wanted

@@ -83,8 +83,13 @@ services:
   setup:
     build: ./tools
     command: ["python", "setup.py"]
-    env_file: .env
+    # Only what setup needs: not the Kibana passwords or encryption key.
     environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - OPENROUTER_MANAGEMENT_KEY=${OPENROUTER_MANAGEMENT_KEY:-}
+      - OPENROUTER_RPM=${OPENROUTER_RPM:-120}
+      - ROUTER_MIN_PROBABILITY=${ROUTER_MIN_PROBABILITY:-0.7}
       - ES_URL=http://elasticsearch:9200
       - KIBANA_URL=http://kibana:5601
       - LAYA_URL=http://laya:8000
@@ -108,6 +113,7 @@ services:
       - ES_URL=http://elasticsearch:9200
       - KIBANA_PUBLIC_URL=http://localhost:${KIBANA_PORT:-5601}
       - ROUTER_MIN_PROBABILITY=${ROUTER_MIN_PROBABILITY:-0.7}
+      - FALLBACK_MODEL=anthropic/claude-haiku-5.5
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     volumes:
@@ -122,8 +128,11 @@ services:
     build: ./tools
     command: ["python", "bench.py"]
     profiles: ["bench"]
-    env_file: .env
+    # OpenRouter prices are public, so the test needs no OpenRouter key: the
+    # LLM calls go through the Elasticsearch inference endpoints.
     environment:
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - LAYA_HOURLY_USD=${LAYA_HOURLY_USD:-0.10}
       - ES_URL=http://elasticsearch:9200
       - LAYA_URL=http://laya:8000
     volumes:

@@ -1,6 +1,7 @@
-# Small Python image for the one-shot setup, the password init and the benchmark.
+# Small Python image for the one-shot setup, the password init and the test script.
 FROM python:3.12-slim
 ENV PIP_NO_CACHE_DIR=1 PYTHONUNBUFFERED=1
-RUN pip install "elasticsearch>=9.0,<10" "requests>=2.32" "pyyaml>=6.0"
 WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+RUN pip install -r requirements.txt
 COPY . /app

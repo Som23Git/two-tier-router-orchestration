@@ -1,0 +1,4 @@
+# Versions setup, init and the test script were tested with.
+elasticsearch==9.5.1
+requests==2.34.2
+PyYAML==6.0.3
